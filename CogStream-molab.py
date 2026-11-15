@@ -586,16 +586,22 @@ def _(ROOT_DIR, TORCHRUN_BIN, clean_env, fs, subprocess):
 
     # Drive requests may spend a long time retrying. Keep all uploads in one
     # worker so those requests cannot block supervision of the training process.
-    # These intervals control backup frequency, status reporting, and how long
-    # the cell waits for backups AFTER it has already reported training's exit.
+    # Successful training must wait for its final backup, regardless of upload
+    # duration. Only FAILED training has a limited backup wait, so a stuck Drive
+    # request cannot delay raising the training error indefinitely.
     _sync_interval_seconds = 60
     _heartbeat_interval_seconds = 60
     _monitor_interval_seconds = 1
-    _final_sync_wait_seconds = 30
+    _failed_training_sync_wait_seconds = 30
+    _final_sync_attempts = 5
+    _final_sync_retry_seconds = 5
     _training_finished = Event()
     _cancel_sync = Event()
     _sync_busy = Event()
     _sync_messages = SimpleQueue()
+    # The worker writes this result; the cell reads it after the worker exits.
+    # Thread termination alone does not prove that its uploads succeeded.
+    _final_sync_result = {"complete": False, "error": None}
     _manifest_name = "_checkpoint_manifest.json"
 
     def _checkpoint_step(name):
@@ -725,8 +731,13 @@ def _(ROOT_DIR, TORCHRUN_BIN, clean_env, fs, subprocess):
                 fs.put(str(marker), f"{remote_target}/{_manifest_name}")
                 for name in manifest["files"]:
                     _check_sync_cancelled()
+                    _sync_messages.put(
+                        f"[Drive Sync] {local_dir.name}: uploading {name} "
+                        f"({manifest['files'][name]['size']:,} bytes)..."
+                    )
                     fs.put(str(local_dir / name), f"{remote_target}/{name}")
                 _check_sync_cancelled()
+                _sync_messages.put(f"[Drive Sync] {local_dir.name}: verifying uploaded files...")
                 remote_files = _remote_files(remote_target)
                 for name, details in manifest["files"].items():
                     if remote_files.get(name, {}).get("size") != details["size"]:
@@ -847,39 +858,73 @@ def _(ROOT_DIR, TORCHRUN_BIN, clean_env, fs, subprocess):
         # Never start a second uploader if this one stalls: that would pile up
         # requests and permit concurrent writes to the same remote files.
         audit_uploaded = False
+        final_attempt = 0
         while not _cancel_sync.is_set():
             # Setting this event wakes the worker for a final pass immediately,
             # rather than waiting out the normal 60-second backup interval.
             final_pass = _training_finished.wait(_sync_interval_seconds)
             if _cancel_sync.is_set():
                 return
+            if final_pass:
+                final_attempt += 1
+                _sync_messages.put(f"[Drive Sync] Final backup attempt {final_attempt}/{_final_sync_attempts}...")
+            failed_items = []
             _sync_busy.set()
             try:
                 # trainer_state.json is an initial readiness hint; the upload
                 # helper validates all required resume files before publishing.
                 if local_ckpt_dir.exists():
-                    for ckpt in sorted(local_ckpt_dir.glob("checkpoint-*")):
+                    # Prioritize the latest weights, including a final checkpoint
+                    # created while a previous periodic backup was still busy.
+                    checkpoints = sorted(
+                        (path for path in local_ckpt_dir.glob("checkpoint-*") if path.is_dir()),
+                        key=lambda path: _checkpoint_step(path.name), reverse=True,
+                    )
+                    for ckpt in checkpoints:
                         if _cancel_sync.is_set():
                             return
-                        if ckpt.name not in uploaded_ckpts and (ckpt / "trainer_state.json").is_file():
+                        if ckpt.name not in uploaded_ckpts and (final_pass or (ckpt / "trainer_state.json").is_file()):
                             _sync_messages.put(f"[Drive Sync] Uploading {ckpt.name}...")
                             if _upload_checkpoint(ckpt, f"{remote_dir}/{ckpt.name}"):
                                 uploaded_ckpts.add(ckpt.name)
+                            else:
+                                failed_items.append(ckpt.name)
                     if final_pass:
                         for item in local_ckpt_dir.iterdir():
-                            _upload_file(item, f"{remote_dir}/{item.name}")
+                            if item.is_file() and not _upload_file(item, f"{remote_dir}/{item.name}"):
+                                failed_items.append(item.name)
 
-                _upload_file(log_file, f"{remote_dir}/stage1_training.log")
+                if not _upload_file(log_file, f"{remote_dir}/stage1_training.log"):
+                    failed_items.append(log_file.name)
                 if not audit_uploaded and audit_file.is_file():
                     audit_uploaded = _upload_file(audit_file, f"{remote_dir}/qa_format_audit.json")
+                    if not audit_uploaded:
+                        failed_items.append(audit_file.name)
             except Exception as e:
                 # For example, Trainer may rotate a checkpoint while we scan
                 # local files. A backup error must not terminate monitoring.
                 _sync_messages.put(f"[Drive Sync Warning] Backup pass failed: {e}")
+                failed_items.append(str(e))
             finally:
                 _sync_busy.clear()
             if final_pass:
-                return
+                if not failed_items:
+                    _final_sync_result["complete"] = True
+                    _final_sync_result["error"] = None
+                    _sync_messages.put("[Drive Sync] Final backup completed and validated.")
+                    return
+                _final_sync_result["error"] = f"Backup not confirmed for: {', '.join(failed_items)}"
+                if final_attempt >= _final_sync_attempts:
+                    _sync_messages.put(f"[Drive Sync Error] {_final_sync_result['error']}")
+                    return
+                _sync_messages.put(
+                    f"[Drive Sync Warning] Final backup incomplete; retrying in {_final_sync_retry_seconds}s..."
+                )
+                # Retry returned errors a bounded number of times. Requests may
+                # take as long as needed; attempts are counted only after the
+                # current backup pass returns with an error.
+                if _cancel_sync.wait(_final_sync_retry_seconds):
+                    return
 
     # A daemon worker cannot keep the notebook kernel alive during shutdown.
     # Python cannot forcibly stop a thread inside fs.put(); cancellation below
@@ -927,8 +972,33 @@ def _(ROOT_DIR, TORCHRUN_BIN, clean_env, fs, subprocess):
         _drain_sync_messages()
 
         _training_finished.set()
-        print(f"\n[Drive Sync] Waiting up to {_final_sync_wait_seconds}s for final backup...", flush=True)
-        _sync_thread.join(timeout=_final_sync_wait_seconds)
+        _backup_wait_started = monotonic()
+        _backup_deadline = None
+        if proc.returncode == 0:
+            print("\n[Drive Sync] Waiting for final checkpoint upload and validation...", flush=True)
+        else:
+            _backup_deadline = _backup_wait_started + _failed_training_sync_wait_seconds
+            print(f"\n[Drive Sync] Waiting up to {_failed_training_sync_wait_seconds}s for final backup after training failure...", flush=True)
+        _next_backup_heartbeat = _backup_wait_started + _heartbeat_interval_seconds
+        while _sync_thread.is_alive():
+            _join_seconds = _monitor_interval_seconds
+            if _backup_deadline is not None:
+                _remaining_seconds = _backup_deadline - monotonic()
+                if _remaining_seconds <= 0:
+                    break
+                _join_seconds = min(_join_seconds, _remaining_seconds)
+            _sync_thread.join(timeout=_join_seconds)
+            # Drain worker messages between short joins so checkpoint/file
+            # progress remains visible throughout the final backup.
+            _drain_sync_messages()
+            if _sync_thread.is_alive() and monotonic() >= _next_backup_heartbeat:
+                print(
+                    f"[Drive Sync] Still waiting for final backup "
+                    f"({monotonic() - _backup_wait_started:.0f}s elapsed); "
+                    "the training process has already exited.",
+                    flush=True,
+                )
+                _next_backup_heartbeat = monotonic() + _heartbeat_interval_seconds
         if _sync_thread.is_alive():
             _cancel_sync.set()
             print(
@@ -942,7 +1012,13 @@ def _(ROOT_DIR, TORCHRUN_BIN, clean_env, fs, subprocess):
         # Backup timing/errors cannot replace the training process's exit code.
         if proc.returncode != 0:
             raise subprocess.CalledProcessError(proc.returncode, stage1_cmd)
-        print("[Stage 1] Training completed successfully.", flush=True)
+        if not _final_sync_result["complete"]:
+            _backup_error = _final_sync_result["error"] or "The upload worker exited without confirming final backup."
+            raise RuntimeError(
+                f"Training finished successfully, but final Drive backup failed. {_backup_error}. "
+                f"Local checkpoints remain at {local_ckpt_dir}."
+            )
+        print("[Stage 1] Training completed successfully; final Drive backup is confirmed.", flush=True)
     finally:
         # Also wake/cancel an idle backup worker if the cell is interrupted.
         _cancel_sync.set()
