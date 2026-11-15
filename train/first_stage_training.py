@@ -593,12 +593,12 @@ if __name__ == "__main__":
     logits_processor = LogitsProcessorList([StructuredLogitsProcessor(tokenizer)])
     training_args = TrainingArguments(
         output_dir="./stage1_lora_weights_custom",
-        per_device_train_batch_size=4,
+        per_device_train_batch_size=2,
         learning_rate=2e-4,
         lr_scheduler_type="cosine",
         max_grad_norm=0.5,
         warmup_ratio=0.08,
-        gradient_accumulation_steps=4,
+        gradient_accumulation_steps=8,
         num_train_epochs=1,
         logging_strategy="steps",
         logging_steps=20,
