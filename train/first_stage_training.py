@@ -533,7 +533,10 @@ if __name__ == "__main__":
     parser.add_argument("--model_path", type=str, default="model", help="Path to the base model directory.")
     parser.add_argument("--QA_path", type=str, help="Path to the QA directory.")
     parser.add_argument("--resume_from_checkpoint", type=str, default=None, help="Path to previous LoRA adapter or trainer checkpoint to continue training.")
+    parser.add_argument("--num_train_epochs", type=int, default=1, help="Total epochs, including progress from a resumed checkpoint.")
     args = parser.parse_args()
+    if args.num_train_epochs < 1:
+        parser.error("--num_train_epochs must be at least 1")
     model_path = args.model_path
     processor = AutoProcessor.from_pretrained(model_path, trust_remote_code=True)
     tokenizer = processor.tokenizer
@@ -599,7 +602,7 @@ if __name__ == "__main__":
         max_grad_norm=0.5,
         warmup_ratio=0.08,
         gradient_accumulation_steps=8,
-        num_train_epochs=1,
+        num_train_epochs=args.num_train_epochs,
         logging_strategy="steps",
         logging_steps=20,
         save_strategy="steps",

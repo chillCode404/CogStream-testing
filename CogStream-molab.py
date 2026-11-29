@@ -562,6 +562,7 @@ def _(mo):
 def _(ROOT_DIR, TORCHRUN_BIN, clean_env, fs, subprocess):
     import hashlib as _hashlib
     import json as _json
+    import math as _math
     import re as _re
     from collections import deque
     from pathlib import Path as _Path
@@ -580,6 +581,10 @@ def _(ROOT_DIR, TORCHRUN_BIN, clean_env, fs, subprocess):
         )
 
     remote_dir = "Thesis-Data/CogStream-testing/HDR_checkpoints"
+    # Trainer counts total epochs across resumes. Target 2 continues a run
+    # that already completed epoch 1. Change this for later continuations.
+    _target_epoch = 2
+    _run_remote_dir = f"{remote_dir}/epoch_{_target_epoch}"
     local_ckpt_dir = ROOT_DIR / "stage1_lora_weights_custom"
     log_file = ROOT_DIR / "stage1_training.log"
     audit_file = ROOT_DIR / "qa_format_audit.json"
@@ -663,6 +668,12 @@ def _(ROOT_DIR, TORCHRUN_BIN, clean_env, fs, subprocess):
         config = _json.loads((directory / "adapter_config.json").read_text(encoding="utf-8"))
         if not isinstance(state, dict) or type(state.get("global_step")) is not int or state["global_step"] != step:
             raise ValueError("trainer_state.json step does not match its directory")
+        epoch = state.get("epoch")
+        if type(epoch) not in (int, float) or not _math.isfinite(epoch) or epoch <= 0:
+            raise ValueError("trainer_state.json must contain a positive epoch")
+        # Trainer reports progress as a fraction of the epoch. An exact integer
+        # marks the end of that epoch, so 1.0 stays in epoch_1 and 1.1 goes in epoch_2.
+        epoch_number = _math.ceil(epoch)
         if not isinstance(config, dict) or not config:
             raise ValueError("adapter_config.json must contain a configuration object")
         for name, details in files.items():
@@ -674,17 +685,18 @@ def _(ROOT_DIR, TORCHRUN_BIN, clean_env, fs, subprocess):
                     _check_sync_cancelled()
                     digest.update(block)
             details["sha256"] = digest.hexdigest()
-        return {"version": 1, "complete": True, "checkpoint": directory.name, "global_step": step, "files": files}
+        manifest = {"version": 1, "complete": True, "checkpoint": directory.name, "global_step": step, "files": files}
+        return epoch_number, manifest
 
     def _validate_local_checkpoint(directory):
-        snapshot = _checkpoint_snapshot(directory)
+        epoch_number, snapshot = _checkpoint_snapshot(directory)
         marker = directory / _manifest_name
         if marker.exists():
             manifest = _json.loads(marker.read_text(encoding="utf-8"))
             _check_manifest(manifest, directory.name)
             if manifest["files"] != snapshot["files"]:
                 raise ValueError("Local checkpoint size/SHA-256 mismatch")
-        return snapshot
+        return epoch_number, snapshot
 
     def _remote_files(directory):
         # Refresh listings after writes; cached sizes cannot verify an upload.
@@ -715,11 +727,13 @@ def _(ROOT_DIR, TORCHRUN_BIN, clean_env, fs, subprocess):
                 _sync_messages.put(f"[Drive Sync Warning] Failed to upload {local_path.name}: {e}")
         return False
 
-    def _upload_checkpoint(local_dir, remote_target):
+    def _upload_checkpoint(local_dir):
         if _cancel_sync.is_set():
             return False
         try:
-            manifest = _validate_local_checkpoint(local_dir)
+            epoch_number, manifest = _validate_local_checkpoint(local_dir)
+            remote_target = f"{remote_dir}/epoch_{epoch_number}/{local_dir.name}"
+            _sync_messages.put(f"[Drive Sync] Uploading epoch_{epoch_number}/{local_dir.name}...")
             fs.makedirs(remote_target, exist_ok=True)
             with _TemporaryDirectory(prefix="cogstream-manifest-") as temporary:
                 marker = _Path(temporary) / _manifest_name
@@ -744,7 +758,7 @@ def _(ROOT_DIR, TORCHRUN_BIN, clean_env, fs, subprocess):
                         raise ValueError(f"Uploaded file size mismatch: {name}")
                 # Trainer may rotate/delete a checkpoint during a slow upload.
                 # Publish completion only if its local contents are unchanged.
-                if _checkpoint_snapshot(local_dir) != manifest:
+                if _checkpoint_snapshot(local_dir) != (epoch_number, manifest):
                     raise ValueError("Local checkpoint changed during upload")
                 marker.write_text(_json.dumps(manifest, sort_keys=True), encoding="utf-8")
                 _check_sync_cancelled()
@@ -782,28 +796,40 @@ def _(ROOT_DIR, TORCHRUN_BIN, clean_env, fs, subprocess):
             candidate.rename(preserved)
             print(f"[Checkpoint Warning] Preserved invalid {candidate.name} at {preserved}: {e}", flush=True)
 
-    # Restore only the newest VALID remote checkpoint. Download into a hidden
-    # staging directory on the same filesystem, then rename it atomically so a
-    # failed/interrupted download cannot become Trainer's next resume candidate.
-    if not local_ckpts and fs.exists(remote_dir):
+    # Find the latest valid checkpoint across the epoch folders. Prefer a local
+    # copy at the same step, and keep Trainer's local checkpoint layout flat.
+    _local_step = max((_checkpoint_step(path.name) for path in local_ckpts), default=-1)
+    if fs.exists(remote_dir):
         print(f"Checking {remote_dir} for validated checkpoints to resume...", flush=True)
-        candidates = [
-            info for info in fs.ls(remote_dir, detail=True)
-            if info.get("type") == "directory"
-            and _re.fullmatch(r"checkpoint-\d+", info["name"].rstrip("/").split("/")[-1])
-        ]
-        candidates.sort(key=lambda info: _checkpoint_step(info["name"].rstrip("/").split("/")[-1]), reverse=True)
-        for info in candidates:
-            name = info["name"].rstrip("/").split("/")[-1]
+        candidates = []
+        for info in fs.ls(remote_dir, detail=True):
+            epoch_path = info["name"].rstrip("/")
+            folder_name = epoch_path.rsplit("/", 1)[-1]
+            match = _re.fullmatch(r"epoch_([1-9][0-9]*)", folder_name)
+            if info.get("type") != "directory" or match is None:
+                if info.get("type") == "directory" and _re.fullmatch(r"checkpoint-\d+", folder_name):
+                    _had_invalid_checkpoint = True
+                    print(f"[Checkpoint Warning] Move {folder_name} into its epoch folder before restoring it.", flush=True)
+                continue
+            for entry in fs.ls(epoch_path, detail=True):
+                checkpoint_path = entry["name"].rstrip("/")
+                name = checkpoint_path.rsplit("/", 1)[-1]
+                if entry.get("type") == "directory" and _re.fullmatch(r"checkpoint-\d+", name):
+                    candidates.append((_checkpoint_step(name), int(match[1]), checkpoint_path, name))
+        for step, epoch_number, checkpoint_path, name in sorted(candidates, reverse=True):
+            if step <= _local_step:
+                break
             try:
-                remote_files = _remote_files(info["name"])
+                remote_files = _remote_files(checkpoint_path)
                 local_ckpt_dir.mkdir(parents=True, exist_ok=True)
+                # Stage on the same filesystem. A failed download must never
+                # become a checkpoint directory that Trainer can select.
                 with _TemporaryDirectory(dir=local_ckpt_dir, prefix=".restore-") as temporary:
                     staged = _Path(temporary) / name
                     staged.mkdir()
                     manifest = None
                     if _manifest_name in remote_files:
-                        fs.get(f"{info['name']}/{_manifest_name}", str(staged / _manifest_name))
+                        fs.get(f"{checkpoint_path}/{_manifest_name}", str(staged / _manifest_name))
                         manifest = _json.loads((staged / _manifest_name).read_text(encoding="utf-8"))
                         _check_manifest(manifest, name)
                         expected_files = manifest["files"]
@@ -817,10 +843,12 @@ def _(ROOT_DIR, TORCHRUN_BIN, clean_env, fs, subprocess):
                     for fname, details in expected_files.items():
                         if remote_files.get(fname, {}).get("size") != details["size"]:
                             raise ValueError(f"Remote file missing or size mismatch: {fname}")
-                        fs.get(f"{info['name']}/{fname}", str(staged / fname))
+                        fs.get(f"{checkpoint_path}/{fname}", str(staged / fname))
                         if (staged / fname).stat().st_size != details["size"]:
                             raise ValueError(f"Downloaded file size mismatch: {fname}")
-                    _validate_local_checkpoint(staged)
+                    saved_epoch, _ = _validate_local_checkpoint(staged)
+                    if saved_epoch != epoch_number:
+                        raise ValueError(f"Trainer state places {name} in epoch_{saved_epoch}")
                     restored = local_ckpt_dir / name
                     staged.rename(restored)
                 local_ckpts.append(restored)
@@ -828,11 +856,11 @@ def _(ROOT_DIR, TORCHRUN_BIN, clean_env, fs, subprocess):
                     # Only a backup actually restored and verified this run is
                     # known to exist remotely. Other local checkpoints must sync.
                     uploaded_ckpts.add(name)
-                print(f"[Checkpoint] Restored validated {name}.", flush=True)
+                print(f"[Checkpoint] Restored validated {name} from epoch_{epoch_number}.", flush=True)
                 break
             except Exception as e:
                 _had_invalid_checkpoint = True
-                print(f"[Checkpoint Warning] Skipping {name}: {e}", flush=True)
+                print(f"[Checkpoint Warning] Skipping {name} in epoch_{epoch_number}: {e}", flush=True)
     if not local_ckpts and _had_invalid_checkpoint:
         raise RuntimeError(
             "Existing checkpoints failed validation; training was not started from scratch. "
@@ -845,12 +873,14 @@ def _(ROOT_DIR, TORCHRUN_BIN, clean_env, fs, subprocess):
         "train/first_stage_training.py",
         "--model_path", "./model",
         "--QA_path", "./Dataset/Train_dataset/QA_Dataset",
-        "--resume_from_checkpoint", "./stage1_lora_weights_custom"
+        "--resume_from_checkpoint", "./stage1_lora_weights_custom",
+        "--num_train_epochs", str(_target_epoch),
     ]
 
     print("Starting Stage 1 training (Historic Dialogue Retrieval)...", flush=True)
     print(f"All output is being written to: {log_file}", flush=True)
-    print(f"Checkpoints & logs will auto-sync to Google Drive: {remote_dir}", flush=True)
+    print(f"Drive checkpoints are grouped by saved epoch under {remote_dir}.", flush=True)
+    print(f"Run target: {_target_epoch} total epochs. Run logs will sync to {_run_remote_dir}.", flush=True)
     print(f"Monitor in real time from the Molab terminal with:\n    tail -f {log_file}", flush=True)
 
     def _drive_sync_worker():
@@ -884,20 +914,20 @@ def _(ROOT_DIR, TORCHRUN_BIN, clean_env, fs, subprocess):
                         if _cancel_sync.is_set():
                             return
                         if ckpt.name not in uploaded_ckpts and (final_pass or (ckpt / "trainer_state.json").is_file()):
-                            _sync_messages.put(f"[Drive Sync] Uploading {ckpt.name}...")
-                            if _upload_checkpoint(ckpt, f"{remote_dir}/{ckpt.name}"):
+                            if _upload_checkpoint(ckpt):
                                 uploaded_ckpts.add(ckpt.name)
                             else:
                                 failed_items.append(ckpt.name)
-                    if final_pass:
-                        for item in local_ckpt_dir.iterdir():
-                            if item.is_file() and not _upload_file(item, f"{remote_dir}/{item.name}"):
-                                failed_items.append(item.name)
+                fs.makedirs(_run_remote_dir, exist_ok=True)
+                if final_pass and local_ckpt_dir.exists():
+                    for item in local_ckpt_dir.iterdir():
+                        if item.is_file() and not _upload_file(item, f"{_run_remote_dir}/{item.name}"):
+                            failed_items.append(item.name)
 
-                if not _upload_file(log_file, f"{remote_dir}/stage1_training.log"):
+                if not _upload_file(log_file, f"{_run_remote_dir}/stage1_training.log"):
                     failed_items.append(log_file.name)
                 if not audit_uploaded and audit_file.is_file():
-                    audit_uploaded = _upload_file(audit_file, f"{remote_dir}/qa_format_audit.json")
+                    audit_uploaded = _upload_file(audit_file, f"{_run_remote_dir}/qa_format_audit.json")
                     if not audit_uploaded:
                         failed_items.append(audit_file.name)
             except Exception as e:
