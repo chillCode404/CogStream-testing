@@ -118,14 +118,32 @@ def create_visual_summary_prompt(P, timestamps, image_token="<image>"):
     final_prompt = "".join(prompt_parts)
     return final_prompt
 
-def process_input_ids(text, if_visual, hist_qs, hist_as, current_question, tokenizer):
+def parse_qa_selection(selection, history_length):
+    if_visual = True
+    parts = selection.strip('[]').split(',')
+    if parts and parts[0].strip() in ('yes', 'no'):
+        if_visual = parts[0].strip() == 'yes'
+        parts = parts[1:]
+
+    selected_turn_ids = {}
+    for part in parts:
+        try:
+            turn_id = int(part)
+        except ValueError:
+            continue
+        if 0 <= turn_id < history_length:
+            selected_turn_ids[turn_id] = None
+    return list(selected_turn_ids), if_visual
+
+
+def process_input_ids(text, if_visual, selected_turn_ids, current_turn_id):
     if not if_visual:
         text = re.sub(r'Time \d+\.\d+s:(?:<image>)*,', '', text)
         text = re.sub(r'Time \d+\.\d+s:(?:<image>)*\n', '', text)
 
     segments = text.split('<|im_start|>')[1:]
     filtered_segments = []
-    last_user_question = current_question
+    user_turn_id = -1
     
     for segment in segments:
         role_content = segment.split('\n', 1)
@@ -140,24 +158,21 @@ def process_input_ids(text, if_visual, hist_qs, hist_as, current_question, token
             continue
 
         if role == 'user':
+            user_turn_id += 1
             visual_content = ''
-            question = content
             if if_visual:
                 match = re.match(r'((?:(?:Time \d+\.\d+s:(?:<image>)*),?)*)\s*(.*)', content)
                 if match:
                     visual_content = match.group(1).rstrip(',').strip()
-                    question = match.group(2).strip()
 
-            if question == last_user_question:
-                filtered_segments.append(f'<|im_start|>{role}\n{content}<|im_end|>\n')
-            elif question in hist_qs:
+            if user_turn_id == current_turn_id or user_turn_id in selected_turn_ids:
                 filtered_segments.append(f'<|im_start|>{role}\n{content}<|im_end|>\n')
             elif if_visual and visual_content:
                 filtered_segments.append(f'<|im_start|>{role}\n{visual_content}')
             continue
 
         if role == 'assistant':
-            if content in hist_as:
+            if user_turn_id in selected_turn_ids:
                 filtered_segments.append(f'<|im_start|>{role}\n{content}<|im_end|>\n')
 
     filtered_segments.append(f'<|im_start|>assistant\n')
@@ -476,31 +491,9 @@ class Videollama3MetaForCausalLM(ABC):
         return mm_features, input_ids, attention_mask, position_ids, labels
     
     def prepare_inputs(self, selection_module_output, original_text=None, answer=None):
-        if_visual = True
-        selected_indices = []
-
-        cleaned_str = selection_module_output.strip('[]')
-        parts = cleaned_str.split(',')
-
-        if parts and parts[0]:
-            first_char = parts[0].strip()
-            if first_char == 'no':
-                if_visual = False
-                parts = parts[1:]
-            elif first_char == 'yes':
-                parts = parts[1:]
-        
-        for part in parts:
-            stripped_part = part.strip()
-            if stripped_part:
-                try:
-                    selected_indices.append(int(stripped_part))
-                except ValueError:
-                    continue
-                
-        hist_qs = [self.hist_qs[i] for i in selected_indices if i < len(self.hist_qs)]
-        hist_as = [self.hist_as[i] for i in selected_indices if i < len(self.hist_qs)]
-        new_prompt = process_input_ids(original_text, if_visual, hist_qs, hist_as, self.current_question, self.tokenizer)
+        current_turn_id = len(self.hist_qs)
+        selected_turn_ids, if_visual = parse_qa_selection(selection_module_output, current_turn_id)
+        new_prompt = process_input_ids(original_text, if_visual, set(selected_turn_ids), current_turn_id)
         if answer is not None:
             original_input_length = len(self.tokenizer(new_prompt, padding=False, truncation=True, return_tensors='pt')["input_ids"][0])
             new_prompt = new_prompt + answer
@@ -807,7 +800,7 @@ class Videollama3Qwen2ForCausalLM(Qwen2ForCausalLM, Videollama3MetaForCausalLM):
         ), selection_module_output
     
     @torch.no_grad()
-    def qa_selection(self, current_question=None, hist_qs=None, hist_as=None, tokenizer=None, original_text=None, input_ids=None, attention_mask=None, mode="FCC", select_gt=None, if_visual=None, **kwargs):
+    def qa_selection(self, current_question=None, hist_qs=None, hist_as=None, tokenizer=None, original_text=None, input_ids=None, attention_mask=None, mode="FCC", select_gt=None, if_visual=None, select_top_k=None, **kwargs):
         
         self.tokenizer = tokenizer
         self.hist_qs = hist_qs
@@ -822,6 +815,10 @@ class Videollama3Qwen2ForCausalLM(Qwen2ForCausalLM, Videollama3MetaForCausalLM):
                 if_visual = True
             else:
                 selection_module_output = select_qas(current_question, hist_qs, hist_as, self, tokenizer)
+                if select_top_k is not None:
+                    # The controlled evaluation takes HDR's first valid IDs and always uses video.
+                    selected_ids, _ = parse_qa_selection(selection_module_output, len(hist_qs))
+                    selection_module_output = "[" + ",".join(["yes", *map(str, selected_ids[:select_top_k])]) + "]"
                 new_inputs, if_visual = self.prepare_inputs(selection_module_output, original_text=original_text)
                 new_input_ids = new_inputs["input_ids"].to(input_ids.device)
                 new_attention_mask = new_inputs["attention_mask"].to(input_ids.device)
