@@ -21,6 +21,7 @@
 """PyTorch VideoLLaMA3 vision encoder model."""
 
 import importlib.util
+from itertools import groupby
 import os.path as osp
 import math
 import warnings
@@ -335,18 +336,27 @@ class VisionSdpaAttention(VisionAttention):
         query_states = apply_rotary_pos_emb_vision(query_states.unsqueeze(0), rotary_pos_emb).squeeze(0)
         key_states = apply_rotary_pos_emb_vision(key_states.unsqueeze(0), rotary_pos_emb).squeeze(0)
 
-        attention_mask = torch.zeros([1, seq_length, seq_length], device=query_states.device, dtype=torch.bool)
-        for i in range(1, len(cu_seqlens)):
-            attention_mask[..., cu_seqlens[i - 1] : cu_seqlens[i], cu_seqlens[i - 1] : cu_seqlens[i]] = True
-
-        query_states = query_states.transpose(0, 1)
-        key_states = key_states.transpose(0, 1)
-        value_states = value_states.transpose(0, 1)
-        attn_output = F.scaled_dot_product_attention(query_states, key_states, value_states, attention_mask, dropout_p=0.0)
-        attn_output = attn_output.transpose(0, 1)
-        attn_output = attn_output.reshape(seq_length, -1)
-        attn_output = self.out_proj(attn_output)
-        return attn_output
+        # The original mask allowed attention only within each frame. Batch
+        # adjacent frames of the same size without allocating a video-wide mask.
+        lengths = cu_seqlens.diff().tolist()
+        attn_output = torch.empty_like(query_states)
+        start = 0
+        for frame_tokens, frames in groupby(lengths):
+            frame_count = sum(1 for _ in frames)
+            # Bound the score matrix even when SDPA uses the math backend.
+            scores_per_frame = self.num_heads * frame_tokens**2
+            batch_size = max(1, min(32, (1 << 26) // scores_per_frame))
+            for offset in range(0, frame_count, batch_size):
+                count = min(batch_size, frame_count - offset)
+                end = start + count * frame_tokens
+                shape = (count, frame_tokens, self.num_heads, self.head_dim)
+                query = query_states[start:end].reshape(shape).transpose(1, 2)
+                key = key_states[start:end].reshape(shape).transpose(1, 2)
+                value = value_states[start:end].reshape(shape).transpose(1, 2)
+                attended = F.scaled_dot_product_attention(query, key, value, dropout_p=0.0)
+                attn_output[start:end] = attended.transpose(1, 2).reshape(-1, self.num_heads, self.head_dim)
+                start = end
+        return self.out_proj(attn_output.reshape(seq_length, -1))
 
 
 VISION_ATTENTION_CLASSES = {
