@@ -1,18 +1,18 @@
-"""Evaluate dense historical QA retrieval on CogStream reference answers."""
+"""Evaluate historical QA retrieval on CogStream reference answers."""
 
 import argparse
 import json
+import sys
 from dataclasses import asdict
 from pathlib import Path
 from statistics import mean
 
-# Works both as a direct script and as python -m evaluate.retrieval_eval.
-if __package__:
-    from .qa_retrieval.cogstream import BGE_MODEL, BGE_REVISION, BGEEncoder, make_retriever
-    from .qa_retrieval.dataset import dialogue_paths, load_dialogue
-else:
-    from qa_retrieval.cogstream import BGE_MODEL, BGE_REVISION, BGEEncoder, make_retriever
-    from qa_retrieval.dataset import dialogue_paths, load_dialogue
+# Support both direct script execution and python -m evaluate.retrieval_eval.
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from evaluate.qa_retrieval.cogstream import BGE_MODEL, BGE_REVISION, BGEEncoder, make_retriever
+from evaluate.qa_retrieval.dataset import dialogue_paths, load_dialogue
 
 
 CUTOFFS = (1, 3, 5, 10)
@@ -34,7 +34,9 @@ def score_turn(ranked_ids, gold_ids, history_length):
 def evaluate_dialogue(dialogue, retriever):
     turns = dialogue.turns
     reference_history = [turn.to_history(turn.reference_answer) for turn in turns[:-1]]
-    retriever.prime([turn.query for turn in turns[1:]], reference_history)
+    prime = getattr(retriever, "prime", None)
+    if prime is not None:
+        prime([turn.query for turn in turns[1:]], reference_history)
     predictions = []
     for turn in turns:
         turn_id = turn.query.turn_id
@@ -69,37 +71,78 @@ def summarize(predictions):
     }
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--query_dir", required=True, help="Path to Test_dataset/QA_Dataset")
-    parser.add_argument("--output_dir", required=True)
-    parser.add_argument("--video-id", action="append", help="Restrict to this video ID. Repeat as needed.")
-    parser.add_argument("--qa-embedding-device", choices=("cpu", "cuda"), default="cpu")
-    args = parser.parse_args()
-
-    try:
-        dialogues = [load_dialogue(path) for path in dialogue_paths(args.query_dir, args.video_id)]
+def evaluate_method(method, dialogues, args, output_dir):
+    if method == "dense":
         encoder = BGEEncoder(args.qa_embedding_device)
-    except ValueError as error:
-        parser.error(str(error))
+
+        def new_retriever():
+            return make_retriever("dense", encoder)
+
+        metadata = {
+            "encoder": BGE_MODEL,
+            "encoder_revision": BGE_REVISION,
+            "embedding_device": args.qa_embedding_device,
+        }
+    else:
+        from evaluate.qa_retrieval.hdr import load_hdr_retriever
+
+        retriever = load_hdr_retriever(args.model_path, args.hdr_adapter)
+
+        def new_retriever():
+            return retriever
+
+        metadata = {
+            "model_path": str(args.model_path),
+            "hdr_adapter": str(args.hdr_adapter),
+            "device": "cuda",
+            "ranking": "selector output order",
+        }
 
     predictions = []
-    for dialogue in dialogues:
-        predictions.extend(evaluate_dialogue(dialogue, make_retriever("dense", encoder)))
+    for index, dialogue in enumerate(dialogues, start=1):
+        predictions.extend(evaluate_dialogue(dialogue, new_retriever()))
+        if args.qa_retriever != "dense" and (index % 10 == 0 or index == len(dialogues)):
+            print(f"{method}: {index}/{len(dialogues)} videos", flush=True)
 
-    summary = {
-        "history": "reference",
-        "encoder": BGE_MODEL,
-        "encoder_revision": BGE_REVISION,
-        "embedding_device": args.qa_embedding_device,
-        **summarize(predictions),
-    }
-    output_dir = Path(args.output_dir)
+    summary = {"history": "reference", **metadata, **summarize(predictions)}
     output_dir.mkdir(parents=True, exist_ok=True)
     for file_name, data in (("retrieval_predictions.json", predictions), ("retrieval_summary.json", summary)):
         (output_dir / file_name).write_text(
             json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False) + "\n", encoding="utf-8"
         )
+    return summary
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--query_dir", required=True, help="Path to Test_dataset/QA_Dataset")
+    parser.add_argument("--output_dir", required=True)
+    parser.add_argument("--video-id", action="append", help="Restrict to this video ID. Repeat as needed.")
+    parser.add_argument("--qa-retriever", choices=("dense", "hdr", "both"), default="dense")
+    parser.add_argument("--qa-embedding-device", choices=("cpu", "cuda"), default="cpu")
+    parser.add_argument("--model-path", type=Path, help="Local VideoLLaMA3 model directory for HDR.")
+    parser.add_argument("--hdr-adapter", type=Path, help="Local Stage 1 LoRA checkpoint for HDR.")
+    args = parser.parse_args()
+    if args.qa_retriever != "dense" and not (args.model_path and args.hdr_adapter):
+        parser.error("HDR requires --model-path and --hdr-adapter")
+
+    output_dir = Path(args.output_dir)
+    try:
+        dialogues = [load_dialogue(path) for path in dialogue_paths(args.query_dir, args.video_id)]
+        if args.qa_retriever == "both":
+            summary = {
+                method: evaluate_method(method, dialogues, args, output_dir / method)
+                for method in ("dense", "hdr")
+            }
+            pending = output_dir / ".comparison_summary.json.tmp"
+            pending.write_text(
+                json.dumps(summary, indent=2, allow_nan=False) + "\n", encoding="utf-8"
+            )
+            pending.replace(output_dir / "comparison_summary.json")
+        else:
+            summary = evaluate_method(args.qa_retriever, dialogues, args, output_dir)
+    except ValueError as error:
+        parser.error(str(error))
     print(json.dumps(summary, indent=2))
 
 
